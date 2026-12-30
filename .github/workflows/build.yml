@@ -1,0 +1,232 @@
+name: Build APK
+on: [push, workflow_dispatch]
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Create project files
+        run: |
+          mkdir -p app/src/main/java/com/yasin/uninstaller app/src/main/assets app/src/main/res/drawable
+          cat > settings.gradle <<'END_OF_FILE'
+          pluginManagement { repositories { google(); mavenCentral(); gradlePluginPortal() } }
+          dependencyResolutionManagement { repositories { google(); mavenCentral() } }
+          include ':app'
+          END_OF_FILE
+          cat > build.gradle <<'END_OF_FILE'
+          plugins { id 'com.android.application' version '8.5.2' apply false }
+          END_OF_FILE
+          cat > app/build.gradle <<'END_OF_FILE'
+          plugins { id 'com.android.application' }
+          android {
+            namespace 'com.yasin.uninstaller'
+            compileSdk 34
+            defaultConfig { applicationId 'com.yasin.uninstaller'; minSdk 26; targetSdk 34; versionCode 1; versionName '1.0' }
+            compileOptions { sourceCompatibility JavaVersion.VERSION_17; targetCompatibility JavaVersion.VERSION_17 }
+          }
+          END_OF_FILE
+          cat > app/src/main/AndroidManifest.xml <<'END_OF_FILE'
+          <manifest xmlns:android="http://schemas.android.com/apk/res/android" xmlns:tools="http://schemas.android.com/tools">
+            <uses-permission android:name="android.permission.QUERY_ALL_PACKAGES" tools:ignore="QueryAllPackagesPermission"/>
+            <uses-permission android:name="android.permission.REQUEST_DELETE_PACKAGES"/>
+            <uses-permission android:name="android.permission.PACKAGE_USAGE_STATS" tools:ignore="ProtectedPermissions"/>
+            <application android:label="অ্যাপ ক্লিনার" android:icon="@drawable/icon" android:theme="@android:style/Theme.Material.Light.NoActionBar">
+              <activity android:name=".MainActivity" android:exported="true">
+                <intent-filter>
+                  <action android:name="android.intent.action.MAIN"/>
+                  <category android:name="android.intent.category.LAUNCHER"/>
+                </intent-filter>
+              </activity>
+            </application>
+          </manifest>
+          END_OF_FILE
+          cat > app/src/main/java/com/yasin/uninstaller/MainActivity.java <<'END_OF_FILE'
+          package com.yasin.uninstaller;
+
+          import android.app.*;
+          import android.app.usage.*;
+          import android.content.*;
+          import android.content.pm.*;
+          import android.graphics.*;
+          import android.graphics.drawable.Drawable;
+          import android.util.Base64;
+          import android.net.Uri;
+          import android.os.*;
+          import android.provider.Settings;
+          import android.webkit.*;
+          import org.json.*;
+          import java.util.*;
+
+          public class MainActivity extends Activity {
+            private WebView web;
+            private final ArrayDeque<String> queue = new ArrayDeque<>();
+            private boolean busy = false;
+
+            @Override public void onCreate(Bundle b) {
+              super.onCreate(b);
+              web = new WebView(this);
+              web.getSettings().setJavaScriptEnabled(true);
+              web.addJavascriptInterface(new Bridge(), "Android");
+              setContentView(web);
+              web.loadUrl("file:///android_asset/index.html");
+            }
+
+            @Override protected void onResume() {
+              super.onResume();
+              if (!busy) web.evaluateJavascript("window.reload&&reload()", null);
+            }
+
+            private boolean hasUsage() {
+              AppOpsManager o = (AppOpsManager) getSystemService(APP_OPS_SERVICE);
+              return o.checkOpNoThrow(AppOpsManager.OPSTR_GET_USAGE_STATS, android.os.Process.myUid(), getPackageName()) == AppOpsManager.MODE_ALLOWED;
+            }
+
+            private String icon(Drawable d) {
+              Bitmap b = Bitmap.createBitmap(72, 72, Bitmap.Config.ARGB_8888);
+              d.setBounds(0, 0, 72, 72);
+              d.draw(new Canvas(b));
+              java.io.ByteArrayOutputStream out = new java.io.ByteArrayOutputStream();
+              b.compress(Bitmap.CompressFormat.PNG, 100, out);
+              return Base64.encodeToString(out.toByteArray(), Base64.NO_WRAP);
+            }
+
+            private void load() {
+              PackageManager pm = getPackageManager();
+              boolean usage = hasUsage();
+              long now = System.currentTimeMillis(), month = 30L * 86400000L;
+              Map<String, UsageStats> used = usage
+                ? ((UsageStatsManager) getSystemService(USAGE_STATS_SERVICE)).queryAndAggregateUsageStats(now - month, now)
+                : new HashMap<>();
+              StorageStatsManager ssm = (StorageStatsManager) getSystemService(STORAGE_STATS_SERVICE);
+              JSONArray list = new JSONArray();
+              for (ApplicationInfo a : pm.getInstalledApplications(0)) {
+                if ((a.flags & ApplicationInfo.FLAG_SYSTEM) != 0 || a.packageName.equals(getPackageName())) continue;
+                try {
+                  JSONObject j = new JSONObject();
+                  j.put("pkg", a.packageName);
+                  j.put("name", a.loadLabel(pm).toString());
+                  j.put("icon", icon(a.loadIcon(pm)));
+                  PackageInfo p = pm.getPackageInfo(a.packageName, PackageManager.GET_PERMISSIONS);
+                  JSONArray risk = new JSONArray();
+                  String perms = p.requestedPermissions == null ? "" : Arrays.toString(p.requestedPermissions);
+                  if (perms.contains("_SMS")) risk.put("SMS অনুমতি চায়");
+                  if (perms.contains("SYSTEM_ALERT_WINDOW")) risk.put("অন্য অ্যাপের উপরে দেখাতে চায়");
+                  if (perms.contains("REQUEST_INSTALL_PACKAGES")) risk.put("অ্যাপ ইনস্টল করতে চায়");
+                  String from = pm.getInstallerPackageName(a.packageName);
+                  boolean store = "com.android.vending".equals(from);
+                  if (!store) risk.put("Play Store থেকে ইনস্টল হয়নি");
+                  j.put("risk", risk);
+                  j.put("risky", risk.length() >= 2);
+                  UsageStats u = used.get(a.packageName);
+                  j.put("junk", usage && now - p.firstInstallTime > month && (u == null || u.getTotalTimeInForeground() == 0));
+                  if (usage) {
+                    try {
+                      StorageStats s = ssm.queryStatsForPackage(a.storageUuid, a.packageName, android.os.Process.myUserHandle());
+                      j.put("size", s.getAppBytes() + s.getDataBytes());
+                      j.put("cache", s.getCacheBytes());
+                    } catch (Exception ignored) {}
+                  }
+                  list.put(j);
+                } catch (Exception ignored) {}
+              }
+              runOnUiThread(() -> web.evaluateJavascript("render(" + list + "," + usage + ")", null));
+            }
+
+            private void next() {
+              String pkg = queue.poll();
+              if (pkg == null) { busy = false; web.evaluateJavascript("reload()", null); return; }
+              busy = true;
+              startActivityForResult(new Intent(Intent.ACTION_DELETE, Uri.parse("package:" + pkg)), 1);
+            }
+
+            @Override protected void onActivityResult(int req, int res, Intent data) {
+              if (req == 1) next();
+            }
+
+            class Bridge {
+              @JavascriptInterface public void load() { new Thread(MainActivity.this::load).start(); }
+              @JavascriptInterface public void uninstall(String json) {
+                runOnUiThread(() -> {
+                  try {
+                    JSONArray a = new JSONArray(json);
+                    queue.clear();
+                    for (int i = 0; i < a.length(); i++) queue.add(a.getString(i));
+                    next();
+                  } catch (JSONException ignored) {}
+                });
+              }
+              @JavascriptInterface public void info(String pkg) {
+                startActivity(new Intent(Settings.ACTION_APPLICATION_DETAILS_SETTINGS, Uri.parse("package:" + pkg)));
+              }
+              @JavascriptInterface public void usage() { startActivity(new Intent(Settings.ACTION_USAGE_ACCESS_SETTINGS)); }
+            }
+          }
+          END_OF_FILE
+          cat > app/src/main/assets/index.html <<'END_OF_FILE'
+          <!doctype html><html lang="bn"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
+          <style>
+          *{box-sizing:border-box}body{margin:0;font-family:sans-serif;background:#eef3f1;color:#14231f;padding-bottom:90px}
+          header{position:sticky;top:0;background:#0f5c4a;color:#fff;padding:14px}
+          h1{margin:0 0 10px;font-size:20px}
+          input[type=search]{width:100%;padding:10px;border:0;border-radius:6px;font-size:15px}
+          nav{display:flex;gap:6px;margin-top:10px}
+          nav button{flex:1;background:transparent;color:#fff;border:1px solid #7fb5a6;border-radius:6px;padding:8px}
+          nav button.on{background:#ffd166;color:#14231f;border-color:#ffd166}
+          .note{margin:10px;padding:10px;background:#fff3cd;border-radius:6px;font-size:14px}
+          .row{display:flex;align-items:center;gap:10px;background:#fff;padding:12px;border-bottom:1px solid #dde6e3}
+          .row img{width:40px;height:40px}.row input{width:22px;height:22px}.t{flex:1;min-width:0}.t b{display:block}
+          .t small{color:#566b65}.t .r{color:#b3261e;display:block}
+          button{font:inherit;cursor:pointer}
+          .info{border:1px solid #0f5c4a;background:none;color:#0f5c4a;border-radius:6px;padding:6px}
+          #del{position:fixed;left:12px;right:12px;bottom:14px;padding:15px;border:0;border-radius:8px;background:#b3261e;color:#fff;font-size:17px}
+          #del:disabled{background:#9aa8a4}
+          </style></head><body>
+          <header><h1>অ্যাপ ক্লিনার</h1>
+          <input type="search" id="q" placeholder="অ্যাপ খুঁজুন" oninput="draw()">
+          <nav><button data-f="all" class="on">সব</button><button data-f="junk">ফালতু</button><button data-f="risky">ঝুঁকিপূর্ণ</button><button data-f="cache">ক্যাশ</button></nav></header>
+          <div class="note" id="perm" hidden>ফালতু অ্যাপ ও সাইজ দেখতে “Usage access” অনুমতি দিন। <button class="info" onclick="Android.usage()">অনুমতি দিন</button></div>
+          <div class="note" id="help" hidden></div>
+          <div id="list">অ্যাপ লোড হচ্ছে…</div>
+          <button id="del" disabled onclick="Android.uninstall(JSON.stringify([...sel]))">আনইনস্টল করুন</button>
+          <script>
+          let apps=[],sel=new Set(),f='all';
+          const mb=n=>n==null?'':(n/1048576).toFixed(1)+' MB';
+          function reload(){Android.load()}
+          function render(a,usage){apps=a.sort((x,y)=>(y.size||0)-(x.size||0));
+           sel=new Set([...sel].filter(p=>a.some(x=>x.pkg===p)));perm.hidden=usage;draw()}
+          function el(tag,text,cls){const e=document.createElement(tag);if(text)e.textContent=text;if(cls)e.className=cls;return e}
+          function draw(){
+           let v=apps.filter(a=>a.name.toLowerCase().includes(q.value.toLowerCase())&&(f==='junk'?a.junk:f==='risky'?a.risky:true));
+           if(f==='cache')v.sort((x,y)=>(y.cache||0)-(x.cache||0));
+           help.hidden=f==='all';
+           help.textContent={junk:'৩০ দিনে খোলা হয়নি এমন অ্যাপ। মুছার আগে দেখে নিন।',risky:'অনুমতি দেখে অনুমান করা হয়েছে, এটা ভাইরাস স্ক্যান নয়।',cache:'“খুলুন” চাপুন, তারপর Storage থেকে Clear cache বা Clear data চাপুন। Clear data দিলে লগইন ও সেভ করা তথ্য মুছে যায়।'}[f]||'';
+           list.textContent=v.length?'':'এখানে কোনো অ্যাপ নেই।';
+           for(const a of v){const r=el('div','','row'),c=el('input'),t=el('div','','t'),i=el('button','খুলুন','info');
+            const m=el('img');m.alt='';m.src='data:image/png;base64,'+a.icon;
+            c.type='checkbox';c.checked=sel.has(a.pkg);c.onchange=()=>{c.checked?sel.add(a.pkg):sel.delete(a.pkg);count()};
+            t.append(el('b',a.name),el('small',a.size==null?a.pkg:mb(a.size)+', ক্যাশ '+mb(a.cache)));
+            if(f==='risky')t.append(el('small',a.risk.join(', '),'r'));
+            i.onclick=()=>Android.info(a.pkg);r.append(c,m,t,i);list.append(r)}
+           count()}
+          function count(){del.disabled=!sel.size;del.textContent=sel.size?sel.size+'টি অ্যাপ আনইনস্টল করুন':'আনইনস্টল করতে অ্যাপ বাছুন'}
+          document.querySelectorAll('nav button').forEach(b=>b.onclick=()=>{document.querySelector('nav .on').className='';b.className='on';f=b.dataset.f;draw()});
+          reload();
+          </script></body></html>
+          END_OF_FILE
+          cat > app/src/main/res/drawable/icon.xml <<'END_OF_FILE'
+          <vector xmlns:android="http://schemas.android.com/apk/res/android" android:width="108dp" android:height="108dp" android:viewportWidth="108" android:viewportHeight="108">
+            <path android:fillColor="#0F5C4A" android:pathData="M24,6h60a18,18 0,0 1,18 18v60a18,18 0,0 1,-18 18h-60a18,18 0,0 1,-18 -18v-60a18,18 0,0 1,18 -18z"/>
+            <path android:fillColor="#FFD166" android:pathData="M32,34h44v8h-44z M45,26h18v6h-18z"/>
+            <path android:fillColor="#FFFFFF" android:pathData="M36,46h36l-3,36h-30z"/>
+            <path android:fillColor="#0F5C4A" android:pathData="M45,52h4v24h-4z M59,52h4v24h-4z"/>
+          </vector>
+          END_OF_FILE
+      - uses: actions/setup-java@v4
+        with: { distribution: temurin, java-version: 17 }
+      - uses: gradle/actions/setup-gradle@v4
+        with: { gradle-version: '8.7' }
+      - run: gradle assembleDebug
+      - uses: actions/upload-artifact@v4
+        with:
+          name: app-cleaner-apk
+          path: app/build/outputs/apk/debug/app-debug.apk
